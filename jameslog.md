@@ -1,0 +1,1 @@
+23:30: Okay, starting now. I'm going to setup a new file and mess about with the model a bit to understand what's going on, next commit should be a bunch of prints, I'm going to try keep it incremental as possible
