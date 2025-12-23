@@ -1,6 +1,7 @@
 import torch
 from torch import distributed as dist
-from torch.distributed.tensor.parallel import parallelize_module, ColwiseParallel, RowwiseParallel
+from torch.distributed.tensor.parallel import parallelize_module, ColwiseParallel, RowwiseParallel, SequenceParallel
+from torch.distributed._tensor import Replicate, Shard
 from torch.distributed.device_mesh import init_device_mesh
 import os
 import time
@@ -47,7 +48,7 @@ bias=False
 warmup_iters = 100 # not super necessary potentially
 
 
-MODEL_ARGS = dict(n_layer=8, n_head=n_head, n_embd=n_embd, block_size=block_size,
+MODEL_ARGS = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
                   bias=bias, vocab_size=None, dropout=dropout) 
 
 META_FILE_PATH = "data/shakespeare_char/meta.pkl"
@@ -73,6 +74,21 @@ def get_batch(split):
     else:
         x, y = x.to(device), y.to(device)
     return x, y
+
+@torch.no_grad()
+def estimate_loss():
+    out = {}
+    model.eval()
+    for split in ['train', 'val']:
+        losses = torch.zeros(eval_iters)
+        for k in range(eval_iters):
+            X, Y = get_batch(split)
+            with ctx:
+                logits, loss = model(X, Y)
+            losses[k] = loss.item()
+        out[split] = losses.mean()
+    model.train()
+    return out
 
 ############################################
 
@@ -106,12 +122,21 @@ if __name__ == "__main__":
     model = create_model()
     model = model.to(device)
 
+    if master_process:
+        for module, param in model.named_parameters():
+            print(module)
+
     layer_tp_plan = {}
+
+    #layer_tp_plan["transformer.wte"] = 
+
     for layer_idx in range(n_layer):
+        layer_tp_plan[f'transformer.h.{layer_idx}.attn.c_attn'] = ColwiseParallel(
+            use_local_output=False
+        )
+        layer_tp_plan[f'transformer.h.{layer_idx}.attn.c_proj'] = RowwiseParallel()
         layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_fc'] = ColwiseParallel()
         layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_proj'] = RowwiseParallel()
-
-
 
     model = parallelize_module(
         module=model,
@@ -119,8 +144,12 @@ if __name__ == "__main__":
         parallelize_plan=layer_tp_plan
     )
 
-    X, Y = get_batch("train")
-    
-    logits, loss = model(X, Y)
+    optimiser = torch.optim.AdamW(model.parameters(), lr=0.0001, betas=(0.9, 0.999), foreach=False)
+
+    for step in range(1):
+        X, Y = get_batch('train')
+        logits, loss = model(X, Y)
+        loss.backward()
+        optimiser.step()
 
     teardown()
