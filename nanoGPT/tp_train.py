@@ -73,16 +73,31 @@ if __name__ == "__main__":
     setup()
 
     # bunch of init stolen from train.py
-    ddp_rank = int(os.environ['RANK'])
-    ddp_local_rank = int(os.environ['LOCAL_RANK'])
-    ddp_world_size = int(os.environ['WORLD_SIZE'])
-    device = f'cuda:{ddp_local_rank}'
+    rank = int(os.environ['RANK'])
+    local_rank = int(os.environ['LOCAL_RANK'])
+    world_size = int(os.environ['WORLD_SIZE'])
+    device = f'cuda:{local_rank}'
     torch.cuda.set_device(device)
-    master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
+    master_process = rank == 0 # this process will do logging, checkpointing etc.
 
-    if master_process == True:
-        model = create_model()
-        print(model)
+    tp_mesh = init_device_mesh("cuda", (2,))
 
-    print("hello world")
+    layer_tp_plan = {}
+
+    # just to get warmed up, let's do rowwise then colwise on the MLP
+
+    model = create_model()
+
+    for module, param in model.named_parameters():
+        print(module)
+
+    for layer_idx in range(n_layer):
+        layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_fc.'] = RowwiseParallel()
+
+    parallelize_module(
+        module=model,
+        device_mesh=tp_mesh,
+        parallelize_plan=layer_tp_plan
+    )
+
     teardown()
