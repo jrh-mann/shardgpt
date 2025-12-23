@@ -3,11 +3,13 @@ from torch import distributed as dist
 from torch.distributed.tensor.parallel import parallelize_module, ColwiseParallel, RowwiseParallel, SequenceParallel
 from torch.distributed._tensor import Replicate, Shard
 from torch.distributed.device_mesh import init_device_mesh
+
 import os
 import time
 import pickle
-from model import GPTConfig, GPT
 import numpy as np
+
+from model import GPTConfig, GPT
 
 
 ################ DEFINE MODEL ARGS ################
@@ -17,7 +19,7 @@ import numpy as np
 
 out_dir = 'out-shakespeare-char'
 eval_interval = 250 # keep frequent because we'll overfit
-eval_iters = 200
+eval_iters = 5
 log_interval = 10 # don't print too too often
 
 # we expect to overfit on this small dataset, so only save when val improves
@@ -29,7 +31,7 @@ wandb_run_name = 'mini-gpt'
 
 dataset = 'shakespeare_char'
 gradient_accumulation_steps = 1
-batch_size = 64
+batch_size = 256
 block_size = 256 # context of up to 256 previous characters
 
 # baby GPT model :)
@@ -54,6 +56,10 @@ MODEL_ARGS = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=bloc
 META_FILE_PATH = "data/shakespeare_char/meta.pkl"
 
 device_type = "cuda" # okay to assume
+dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
+
+ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
+ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
 ###################################################
 
@@ -107,6 +113,49 @@ def create_model():
 def teardown():
     dist.destroy_process_group()
 
+def get_tp_plan():
+    layer_tp_plan = {}
+
+    for layer_idx in range(n_layer):
+        layer_tp_plan[f'transformer.h.{layer_idx}.attn.c_attn'] = ColwiseParallel(
+            use_local_output=False
+        )
+        layer_tp_plan[f'transformer.h.{layer_idx}.attn.c_proj'] = RowwiseParallel()
+        layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_fc'] = ColwiseParallel()
+        layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_proj'] = RowwiseParallel()
+
+    return layer_tp_plan
+
+def train_loop(model):
+    optimiser = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.99, 0.999), foreach=False) #set foreach to false (fornow)
+
+    for iter_num in range(10):
+        optimiser.zero_grad()
+
+        X, Y = get_batch('train')
+        logits, loss = model(X, Y)
+
+        loss.backward()
+        print(loss)
+        optimiser.step()
+
+        #if iter_num % eval_interval == 0 and master_process:
+        #    print(f"step {iter_num}: train loss {loss.item()}")
+            #if losses['val'] < best_val_loss:
+            #    best_val_loss = losses['val']
+            #    if iter_num > 0:
+            #        checkpoint = {
+            #            'model': raw_model.state_dict(),
+            #            'optimizer': optimizer.state_dict(),
+            #            'model_args': model_args,
+            #            'iter_num': iter_num,
+            #            'best_val_loss': best_val_loss,
+            #            'config': config,
+            #        }
+            #        print(f"saving checkpoint to {out_dir}")
+            #        torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
+
+
 if __name__ == "__main__":
     setup()
 
@@ -126,17 +175,7 @@ if __name__ == "__main__":
         for module, param in model.named_parameters():
             print(module)
 
-    layer_tp_plan = {}
-
-    #layer_tp_plan["transformer.wte"] = 
-
-    for layer_idx in range(n_layer):
-        layer_tp_plan[f'transformer.h.{layer_idx}.attn.c_attn'] = ColwiseParallel(
-            use_local_output=False
-        )
-        layer_tp_plan[f'transformer.h.{layer_idx}.attn.c_proj'] = RowwiseParallel()
-        layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_fc'] = ColwiseParallel()
-        layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_proj'] = RowwiseParallel()
+    layer_tp_plan = get_tp_plan()
 
     model = parallelize_module(
         module=model,
@@ -144,12 +183,6 @@ if __name__ == "__main__":
         parallelize_plan=layer_tp_plan
     )
 
-    optimiser = torch.optim.AdamW(model.parameters(), lr=0.0001, betas=(0.9, 0.999), foreach=False)
-
-    for step in range(1):
-        X, Y = get_batch('train')
-        logits, loss = model(X, Y)
-        loss.backward()
-        optimiser.step()
+    train_loop(model)
 
     teardown()
