@@ -1,4 +1,4 @@
-23:30: Okay, starting now. I'm going to setup a new file and mess about with the model a bit to understand what's going on, next commit should be a bunch of prints, I'm going to try keep it incremental as possible
+23:30: Okay, starting now. I'm going to setup a new file and mess about with the model a bit to understand what's going on, next commit should be a bunch of prints, I'm going to try keep it incremental as possible. I'm running 2x RTX 4000s. 
 
 00:21: Excellent, some evil bug wherein my setup hangs on parallelize module, going to test with minimal Linear module instead.
 
@@ -31,3 +31,25 @@
 02:13: okay, layer norm is imploding when I try to SequenceParallelise it, I think the fix requires being able to split the actual modules into 
 
 02:21: Nope that did not fix it, who needs sequence parallelism anyway. Added torch.compile for a 0.05s improvement per step (probably noise).
+
+02:33: Okay i think by rights I should be wrapping up, I've left it a bit late to be writing tests, however I feel reasonably confident that this approach is at least utilising both GPUs on nvtop. In fact, they're both at 100% GPU utilisation (I keep memory and batch low because slow and time restrained)
+
+02:41: AGI has been achieved internally.
+
+```number of parameters: 10.65M
+number of parameters: 10.65M
+[INFO] INITIATING TRAINING
+n_layer: 6
+n_head: 6
+n_embd: 384
+block_size: 256
+bias: False
+vocab_size: 65
+dropout: 0.2
+step 0: train loss 3.6340, val loss 3.6561
+step 25: train loss 3.3345, val loss 3.3849
+saving checkpoint to data/shakespeare_char
+step 50: train loss 3.3095, val loss 3.3698
+saving checkpoint to data/shakespeare_char
+step 75: train loss 3.3246, val loss 3.3709```
+
