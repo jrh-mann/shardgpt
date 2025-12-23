@@ -6,6 +6,7 @@ import os
 import time
 import pickle
 from model import GPTConfig, GPT
+import numpy as np
 
 
 ################ DEFINE MODEL ARGS ################
@@ -51,13 +52,34 @@ MODEL_ARGS = dict(n_layer=8, n_head=n_head, n_embd=n_embd, block_size=block_size
 
 META_FILE_PATH = "data/shakespeare_char/meta.pkl"
 
+device_type = "cuda" # okay to assume
+
 ###################################################
+
+data_dir = "data/shakespeare_char"
+def get_batch(split):
+    # We recreate np.memmap every batch to avoid a memory leak, as per
+    # https://stackoverflow.com/questions/45132940/numpy-memmap-memory-usage-want-to-iterate-once/61472122#61472122
+    if split == 'train':
+        data = np.memmap(os.path.join(data_dir, 'train.bin'), dtype=np.uint16, mode='r')
+    else:
+        data = np.memmap(os.path.join(data_dir, 'val.bin'), dtype=np.uint16, mode='r')
+    ix = torch.randint(len(data) - block_size, (batch_size,))
+    x = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
+    y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
+    if device_type == 'cuda':
+        # pin arrays x,y, which allows us to move them to GPU asynchronously (non_blocking=True)
+        x, y = x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
+    else:
+        x, y = x.to(device), y.to(device)
+    return x, y
+
+############################################
 
 def setup():
     dist.init_process_group(backend='nccl') # hardcode nccl because cuda
 
 def create_model():
-    print("Initializing a new model from scratch")
     with open(META_FILE_PATH, 'rb') as f:
         meta = pickle.load(f)
     MODEL_ARGS['vocab_size'] = meta['vocab_size']
@@ -81,23 +103,24 @@ if __name__ == "__main__":
     master_process = rank == 0 # this process will do logging, checkpointing etc.
 
     tp_mesh = init_device_mesh("cuda", (2,))
+    model = create_model()
+    model = model.to(device)
 
     layer_tp_plan = {}
-
-    # just to get warmed up, let's do rowwise then colwise on the MLP
-
-    model = create_model()
-
-    for module, param in model.named_parameters():
-        print(module)
-
     for layer_idx in range(n_layer):
-        layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_fc.'] = RowwiseParallel()
+        layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_fc'] = ColwiseParallel()
+        layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_proj'] = RowwiseParallel()
 
-    parallelize_module(
+
+
+    model = parallelize_module(
         module=model,
         device_mesh=tp_mesh,
         parallelize_plan=layer_tp_plan
     )
+
+    X, Y = get_batch("train")
+    
+    logits, loss = model(X, Y)
 
     teardown()
