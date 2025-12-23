@@ -18,7 +18,7 @@ from model import GPTConfig, GPT
 # good for debugging and playing on macbooks and such
 
 out_dir = 'out-shakespeare-char'
-eval_interval = 250 # keep frequent because we'll overfit
+eval_interval = 25 # keep frequent because we'll overfit
 eval_iters = 5
 log_interval = 10 # don't print too too often
 
@@ -61,6 +61,8 @@ dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported
 ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
 ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
+out_dir = "data/shakespeare_char"
+
 ###################################################
 
 data_dir = "data/shakespeare_char"
@@ -89,8 +91,7 @@ def estimate_loss():
         losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
             X, Y = get_batch(split)
-            with ctx:
-                logits, loss = model(X, Y)
+            logits, loss = model(X, Y)
             losses[k] = loss.item()
         out[split] = losses.mean()
     model.train()
@@ -116,9 +117,9 @@ def teardown():
 def get_tp_plan():
     layer_tp_plan = {}
 
-    for layer_idx in range(n_layer):
+    for layer_idx in range(n_layer): # 
         layer_tp_plan[f'transformer.h.{layer_idx}.attn.c_attn'] = ColwiseParallel(
-            use_local_output=False
+            use_local_output=False # andrej's attention is a single op, so trigger an all gather or his slicing logic implodes 
         )
         layer_tp_plan[f'transformer.h.{layer_idx}.attn.c_proj'] = RowwiseParallel()
         layer_tp_plan[f'transformer.h.{layer_idx}.mlp.c_fc'] = ColwiseParallel()
@@ -126,14 +127,14 @@ def get_tp_plan():
 
     return layer_tp_plan
 
-def train_loop(model):
+def train_loop(model, master_process):
     optimiser = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.99, 0.999), foreach=False) #set foreach to false (fornow)
 
     starttime = time.time()
 
-    steps = 20
+    best_val_loss = 1e8
 
-    for iter_num in range(steps):
+    for iter_num in range(max_iters):
         optimiser.zero_grad()
 
         X, Y = get_batch('train')
@@ -142,23 +143,24 @@ def train_loop(model):
         loss.backward()
         optimiser.step()
 
-        #if iter_num % eval_interval == 0 and master_process:
-        #    print(f"step {iter_num}: train loss {loss.item()}")
-            #if losses['val'] < best_val_loss:
-            #    best_val_loss = losses['val']
-            #    if iter_num > 0:
-            #        checkpoint = {
-            #            'model': raw_model.state_dict(),
-            #            'optimizer': optimizer.state_dict(),
-            #            'model_args': model_args,
-            #            'iter_num': iter_num,
-            #            'best_val_loss': best_val_loss,
-            #            'config': config,
-            #        }
-            #        print(f"saving checkpoint to {out_dir}")
-            #        torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
+        if iter_num % eval_interval == 0:
+            losses = estimate_loss()
+            
+            if master_process:
+                print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
 
-    print((time.time() - starttime) / steps)
+                if losses['val'] < best_val_loss:
+                    best_val_loss = losses['val']
+                    if iter_num > 0:
+                        checkpoint = {
+                            'model': model.state_dict(),
+                            'optimizer': optimiser.state_dict(),
+                            'model_args': MODEL_ARGS,
+                            'iter_num': iter_num,
+                            'best_val_loss': best_val_loss,
+                        }
+                        print(f"saving checkpoint to {out_dir}")
+                        torch.save(checkpoint, os.path.join(out_dir, f'ckpt_{iter_num}.pt'))
 
 
 if __name__ == "__main__":
@@ -176,10 +178,6 @@ if __name__ == "__main__":
     model = create_model()
     model = model.to(device)
 
-    if master_process:
-        for module, param in model.named_parameters():
-            print(module)
-
     layer_tp_plan = get_tp_plan()
 
     model = parallelize_module(
@@ -190,6 +188,10 @@ if __name__ == "__main__":
 
     torch.compile(model)
 
-    train_loop(model)
+    if master_process:
+        print("[INFO] INITIATING TRAINING")
+        for arg in MODEL_ARGS.keys():
+            print(f"{arg}: {MODEL_ARGS[arg]}")
+    train_loop(model, master_process)
 
     teardown()
