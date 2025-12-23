@@ -1,6 +1,6 @@
 import torch
 from torch import distributed as dist
-from torch.distributed.tensor.parallel import parallelize_module, ColwiseParallel, RowwiseParallel, SequenceParallel
+from torch.distributed.tensor.parallel import parallelize_module, ColwiseParallel, RowwiseParallel, SequenceParallel, PrepareModuleInput
 from torch.distributed._tensor import Replicate, Shard
 from torch.distributed.device_mesh import init_device_mesh
 
@@ -31,7 +31,7 @@ wandb_run_name = 'mini-gpt'
 
 dataset = 'shakespeare_char'
 gradient_accumulation_steps = 1
-batch_size = 256
+batch_size = 64
 block_size = 256 # context of up to 256 previous characters
 
 # baby GPT model :)
@@ -129,14 +129,17 @@ def get_tp_plan():
 def train_loop(model):
     optimiser = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.99, 0.999), foreach=False) #set foreach to false (fornow)
 
-    for iter_num in range(10):
+    starttime = time.time()
+
+    steps = 20
+
+    for iter_num in range(steps):
         optimiser.zero_grad()
 
         X, Y = get_batch('train')
         logits, loss = model(X, Y)
 
         loss.backward()
-        print(loss)
         optimiser.step()
 
         #if iter_num % eval_interval == 0 and master_process:
@@ -154,6 +157,8 @@ def train_loop(model):
             #        }
             #        print(f"saving checkpoint to {out_dir}")
             #        torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
+
+    print((time.time() - starttime) / steps)
 
 
 if __name__ == "__main__":
@@ -182,6 +187,8 @@ if __name__ == "__main__":
         device_mesh=tp_mesh,
         parallelize_plan=layer_tp_plan
     )
+
+    torch.compile(model)
 
     train_loop(model)
 
